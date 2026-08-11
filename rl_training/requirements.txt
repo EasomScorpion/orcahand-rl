@@ -1,0 +1,8 @@
+# Pinned to a version that supports ent_coef="auto" for SAC.
+stable-baselines3>=2.2,<3.0
+tensorboard>=2.14
+imageio>=2.31
+imageio-ffmpeg>=0.4.9
+pyyaml>=6.0
+# Required by stable_baselines3.common.vec_env.VecVideoRecorder.
+moviepy>=2.0
