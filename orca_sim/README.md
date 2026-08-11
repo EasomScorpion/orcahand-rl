@@ -13,7 +13,9 @@
 
 ```bash
 uv venv orca --python 3.11
-source orca/bin/activate
+orca\Scripts\activate
+\\source orca/bin/activate
+
 uv pip install orca_sim
 ```
 
