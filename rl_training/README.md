@@ -280,6 +280,178 @@ python rl_training\train_sac.py --total-timesteps 500000 --seed 2 --tb-log-name 
 
 ---
 
+## 7. 加载 `.zip` 策略做部署评估（`deploy_sb3_policy.py`）
+
+[`deploy_sb3_policy.py`](./deploy_sb3_policy.py) 是 `train_*.py` 与真机部署
+链路之间的桥：自动识别 `.zip` 是 SAC 还是 PPO，加载 PyTorch 权重并在
+orca_sim 里跑多个 episode，输出成功率和平均回报。
+
+> 这个脚本**不连真机**——它只是用来确认你训练出的 `.zip` 还能跑、动作合理。
+> 真机部署走下游的
+> [`orcahand-test-main/orca_sim/scripts/sim_to_real.py`](../../orcahand-test-main/orca_sim/scripts/sim_to_real.py)。
+
+### 7.1 用法
+
+```powershell
+# 加载 SAC 最终策略跑 10 个回合
+python rl_training\deploy_sb3_policy.py `
+    --policy rl_training\checkpoints\sac_final.zip `
+    --episodes 10
+
+# 加载 PPO 最佳策略（EvalCallback 自动存的）
+python rl_training\deploy_sb3_policy.py `
+    --policy rl_training\checkpoints\best_model.zip `
+    --episodes 20
+
+# 用训练时的随机采样（默认 deterministic=True 走均值）
+python rl_training\deploy_sb3_policy.py `
+    --policy rl_training\checkpoints\sac_final.zip `
+    --stochastic --episodes 5
+
+# 看 obs 的拆解 + 导出评估结果到 JSON
+python rl_training\deploy_sb3_policy.py `
+    --policy rl_training\checkpoints\sac_final.zip `
+    --log-obs --out-json rl_training\logs\deploy_report.json
+```
+
+### 7.2 输出示例
+
+```
+[deploy] loading policy: rl_training\checkpoints\sac_final.zip
+[deploy] zip members: ['data', 'pytorch_variables.pth', 'policy.pth',
+        'actor.optimizer.pth', 'critic.optimizer.pth',
+        'ent_coef_optimizer.pth', '_stable_baselines3_version',
+        'system_info.txt']
+[deploy] inferred algo: SAC  policy_class: SACPolicy@...sac.policies
+        num_timesteps (at save): 500000
+[deploy] loaded SAC policy on device=cpu
+[deploy] env=OrcaHandRightCubeOrientation-v2  render_mode=None
+[deploy] obs_dim=51  act_dim=17  act_low=-1.134  act_high=1.868
+[deploy] ep=  1/10  return= 124.08  len= 200  success=no
+...
+[deploy] === summary ===
+  algo:           SAC
+  episodes:       10
+  success_rate:   0.000 (0/10)
+  mean_return:    +124.076 (± 0.000)
+  mean_length:    200.0
+  elapsed:        2.8s
+```
+
+> `success_rate=0` 不一定是脚本问题——50k smoke checkpoint 本来就没收敛。
+> 看训练曲线 `rollout/success_rate` 是否有抬升。
+
+### 7.3 `.zip` 里面到底是什么
+
+Stable-Baselines3 用 `model.save(path)` 写出时**整个就是一个 zip 文件**，
+扩展名写死成 `.zip`。打开它你看到的成员如下（不同算法略有差异）：
+
+| 文件 | SAC | PPO | 是什么 |
+|---|---|---|---|
+| `data` | ✅ | ✅ | JSON manifest：保存时全部超参、`observation_space`、`action_space`、`_total_timesteps`、`policy_class`（cloudpickle 序列化）等 |
+| `policy.pth` | ✅ | ✅ | 策略网络 PyTorch state_dict（actor；PPO 还含 critic） |
+| `pytorch_variables.pth` | ✅ | ✅ | SB3 用到的 Python 对象（如 SAC 的 `log_ent_coef` 张量）的 state |
+| `actor.optimizer.pth` | ✅ |   | SAC actor 的 Adam optimizer 状态 |
+| `critic.optimizer.pth` | ✅ |   | SAC critic 的 Adam optimizer 状态 |
+| `ent_coef_optimizer.pth` | ✅ |   | SAC entropy coefficient 的 optimizer 状态 |
+| `policy.optimizer.pth` |   | ✅ | PPO 单个 optimizer（actor+critic 共享 Adam） |
+| `_stable_baselines3_version` | ✅ | ✅ | 当时保存的 SB3 版本字符串（加载时校验） |
+| `system_info.txt` | ✅ | ✅ | Python / PyTorch / 硬件信息 |
+
+部署（inference）只用 **`policy.pth`** 和 **`data` 里记录的 obs/action 维度**。
+其它 `.optimizer.pth`、`pytorch_variables.pth` 是为了**恢复训练**用的，
+部署时不需要、可以删掉以减小体积。
+
+**`policy.pth` 存的就是网络权重**——SAC 用 `MLP([256, 256])` 把 51 维 obs
+映射成 17 维 action 的均值和 log_std；PPO 用同一个 `MlpPolicy` 但只取 action
+均值。训练结束后这个 mapping 已经被冻结，所以
+`model.predict(obs, deterministic=True)` 就是「给一帧状态、出一个动作」——
+这就是所谓"引导机械手"的全部机制。
+
+部署时其实只需要 4 个 API 调用：
+
+```python
+from stable_baselines3 import SAC  # 或 PPO
+model = SAC.load("sac_final.zip", device="cpu")
+obs, _ = env.reset()
+while True:
+    action, _ = model.predict(obs, deterministic=True)
+    obs, *_ = env.step(action)
+```
+
+### 7.4 SAC vs PPO 的 `.zip` 怎么区分
+
+`data` JSON 里 SB3 **不存 algo 名字**。但有一个标志字段：
+
+- 有 `replay_buffer_class` → **SAC**（off-policy，需要 buffer）
+- 没有 `replay_buffer_class` → **PPO**（on-policy，不用 buffer）
+
+`deploy_sb3_policy.py` 就是按这个区分来自动选择 `SAC.load` 还是 `PPO.load` 的。
+
+### 7.5 策略输出的 17 维动作是什么
+
+是 17 个 actuator 的**目标关节角度（弧度）**——直接喂给 orca_sim 的
+`env.step(action)`，由 MuJoCo 把每个 actuator 驱动到对应 qpos。
+
+- 动作上下界来自 `model.actuator_ctrlrange`（输出里的 `act_low / act_high`）。
+- 真机部署时，要把这 17 维弧度过 `SimToRealDeployer` 做方向翻转 + 弧度→raw，
+  推 TCP 给 `servo_console.py` 再写到 STS3215——详见下游兄弟仓库
+  `sim_to_real.py`。
+
+### 7.6 真机部署时 obs 从哪来？
+
+训练时策略期望的 `obs` 是一段 **51 维向量**（`OrcaHandRightCubeOrientation`），
+来自 orca_sim 内部观测拼接：
+
+| 切片 | 长度 | 内容 | 仿真里从哪里来 |
+|---|---|---|---|
+| `[0:34]` | 34 | 基类 `BaseOrcaHandEnv._get_obs()`：17 维关节位置（rad）+ 17 维关节速度 | `mujoco` 直接读 `data.qpos` / `data.qvel` |
+| `[34:37]` | 3 | 红色面在世界坐标系下的法向量 | cube `mjData` 的旋转四元数 → 转到世界系 |
+| `[37]` | 1 | 红色面与 +z 轴的对齐度（标量，[−1, 1]） | 由上面那个法向量点乘 `[0, 0, 1]` 得到 |
+| `[38:51]` | 14 | 预留扩展（当前实现为空） | — |
+
+仿真里这些值是**白送**的：MuJoCo 直接暴露 `data.qpos`、`data.qvel`、cube 的
+四元数。**真实手和真实方块没有这些"精确坐标"**——你只有：
+
+1. **手部自身状态**（17 维舵机编码器位置）→ 来自 STS3215 的 present position
+   寄存器，通过 `sync_read_position` 读取。**仿真里的关节速度（`qvel`）真机没有**——
+   只能近似为 `(current_pos - prev_pos) / dt` 或者干脆置零。
+2. **方块状态（位置 / 朝向 / 速度）** → **需要外部感知**。这是 sim2real 的核心难点。
+
+### 7.7 现实里能给策略喂的 obs 选项
+
+按实现成本从低到高：
+
+| 方案 | 怎么拿到 obs 的剩余部分 | 优点 | 缺点 |
+|---|---|---|---|
+| **A. 关节角编码器** | 17 路 STS3215 present position → 弧度 → 34 维（含速度差分） | 部署立刻可用 | 没有方块信息 → 策略无法做"重定向"决策 |
+| **B. 单目 + ArUco / AprilTag** | 贴在 cube 面上，`solvePnP` 算 6DoD 姿态 | 工业级成熟方案 | 算力 / 遮挡 / 反光；多面要多个 tag |
+| **C. 多相机融合** | 多个固定视角 + 三角化，遮挡鲁棒 | 精度最高 | 标定繁琐 |
+| **D. 触觉 / 力学** | 通过压力分布推断立方体是否在转 | 不依赖视觉 | 只能推断，不能直接给"红色面朝哪" |
+
+> **如果只喂 34 维「手部状态」给一个在 51 维 obs 上训出来的策略，policy
+> 分布会严重偏离**——SAC 的 actor 网络一旦看到非训练分布的输入就会发散。
+> **必须先做 obs 适配**，否则不能直接 deploy。
+
+### 7.8 推荐的 sim2real obs 适配三步走
+
+1. **加感知**：用方案 B（单目 ArUco）或 C 重建 cube 6DoD 姿态。
+2. **在 orca_sim 里改 obs 构造**：把 `[34:38]` 那 4 维从 `mjData` 读改为
+   **从一个函数里读**（仿真里也走这条路，运行时拿 `mujoco` 的值）。
+3. **真机替换**：把那个函数从"读 mjData"改成"读 ArUco 解算结果"。
+   或者更省事——**训练时就给 obs 加噪声**（domain randomization），
+   让策略对小幅观测误差鲁棒。
+
+`obs_space` 来源和维度不要硬编码：始终用 `env.observation_space.shape[0]`
+而不是写死 51。详见 `rl_training/CLAUDE.md` §"observation_space.shape is the
+source of truth"。
+
+> 简化方案：把任务改成**纯手内状态的子集**——比如让策略在拿到 `info["cube_pose"]`
+> 的环境里做"指令 → 关节动作"的条件策略。`cube_pose` 用 ArUco 测；动作直接给真机。
+> 这种"条件策略 + 显式外部感知"是 sim2real 的工业做法。
+
+---
+
 ## 8. `checkpoints/` 目录里的文件都啥意思
 
 训练跑完后（以 SAC 50k 步为例），`checkpoints\` 里会看到这些文件：
@@ -362,7 +534,7 @@ episode 奖励、长度、`is_success` 等明细。一般**不需要看**，只�
 
 ---
 
-## 7. 下一步（v1 不做，写在这里备用）
+## 9. 下一步（v1 不做，写在这里备用）
 
 - **域随机化**（sim2real 准备）—— 底层环境已经支持方块位置随机化，从那里扩展。
 - **视觉策略** —— 把 MLP 换成 `CnnPolicy`，等本体感知 baseline 稳定了再做。
