@@ -119,9 +119,11 @@ python rl_training\train_sac.py --total-timesteps 50000
 
 预期产物：
 
-- `rl_training\checkpoints\sac_*_steps.zip`（至少 1 个）
-- `rl_training\checkpoints\sac_final.zip`
-- `rl_training\logs\tensorboard\SAC_1\`（用第 2 节的命令看曲线）
+- `rl_training\checkpoints\sac_final.zip`（只有一个 final；50k 步在默认
+  `save_freq=50000` 下**不会触发**任何中间 `sac_*_steps.zip` checkpoint）
+- `rl_training\checkpoints\sac_replay_buffer.pkl`（SAC 专属，按 YAML 里
+  `buffer_size=200000` 约 170 MB）
+- `rl_training\logs\tensorboard\SAC_smoke_run_1\`（用第 2 节的命令看曲线）
 
 ### 3.2 评估冒烟模型
 
@@ -139,7 +141,7 @@ python rl_training\eval.py --algo sac `
 ```powershell
 python rl_training\record_video.py --algo sac `
     --model-path rl_training\checkpoints\sac_final.zip `
-    --output videos\sac_smoke.mp4
+    --output rl_training\videos\sac_smoke.mp4
 ```
 
 打开 `rl_training\videos\sac_smoke.mp4` 看效果。即使只跑了 50k 步，
@@ -192,7 +194,7 @@ python rl_training\eval.py --algo sac `
 ```powershell
 python rl_training\record_video.py --algo sac `
     --model-path rl_training\checkpoints\sac_500k.zip `
-    --output videos\sac_500k.mp4
+    --output rl_training\videos\sac_500k.mp4
 ```
 
 打开 `rl_training\videos\sac_500k.mp4` 看效果。**注意 `--model-path` 用的是
@@ -202,9 +204,15 @@ python rl_training\record_video.py --algo sac `
 **对比冒烟和正式训练**：
 
 ```powershell
+# 冒烟模型的视频
 python rl_training\record_video.py --algo sac `
-    --model-path rl_training\checkpoints\sac_final_smoke.zip `
-    --output videos\sac_smoke_vs_500k.mp4
+    --model-path rl_training\checkpoints\sac_final.zip `
+    --output rl_training\videos\sac_smoke.mp4
+
+# 正式训练模型的视频
+python rl_training\record_video.py --algo sac `
+    --model-path rl_training\checkpoints\sac_500k.zip `
+    --output rl_training\videos\sac_500k.mp4
 ```
 
 冒烟模型录的视频（`videos\sac_smoke.mp4`）和正式训练录的（`videos\sac_500k.mp4`）
@@ -322,20 +330,20 @@ python rl_training\deploy_sb3_policy.py `
         'actor.optimizer.pth', 'critic.optimizer.pth',
         'ent_coef_optimizer.pth', '_stable_baselines3_version',
         'system_info.txt']
-[deploy] inferred algo: SAC  policy_class: SACPolicy@...sac.policies
-        num_timesteps (at save): 500000
+[deploy] inferred algo: SAC  policy_class: SACPolicy@stable_baselines3.sac.policies
+        num_timesteps (at save): 50000
 [deploy] loaded SAC policy on device=cpu
 [deploy] env=OrcaHandRightCubeOrientation-v2  render_mode=None
 [deploy] obs_dim=51  act_dim=17  act_low=-1.134  act_high=1.868
-[deploy] ep=  1/10  return= 124.08  len= 200  success=no
+[deploy] ep=  1/10  return=  55.22  len= 200  success=no
 ...
 [deploy] === summary ===
   algo:           SAC
   episodes:       10
   success_rate:   0.000 (0/10)
-  mean_return:    +124.076 (± 0.000)
+  mean_return:    +55.219 (± 0.000)
   mean_length:    200.0
-  elapsed:        2.8s
+  elapsed:        2.9s
 ```
 
 > `success_rate=0` 不一定是脚本问题——50k smoke checkpoint 本来就没收敛。
@@ -501,10 +509,12 @@ PPO 没有 replay buffer，PPO 的 `checkpoints\` 里就只剩 `*.zip`，没有 
 
 ### 磁盘占用警告 ⚠️
 
-SAC 的 replay buffer 在 1M 容量（YAML 默认值）下占 **约 850 MB / 个**。
-你刚才的 50k 步跑完，`checkpoints\` 里有 5 个 buffer = **4.2 GB**。
+SAC 的 replay buffer 在当前 YAML 默认值 `buffer_size=200_000` 下约 **170 MB / 个**。
+你刚才的 50k 步跑完，`checkpoints\` 里通常只有 `sac_replay_buffer.pkl` 一份 ≈ **170 MB**
+（50k 步默认 `save_freq=50000` 期间不会触发任何中间 buffer 写出）。
 
-500k 步训练会按 `save_freq=10000` 触发 50 次，buffer 文件数 = 50，总共 **~42 GB**。
+500k 步训练会按 `save_freq=10000` 触发 50 次，buffer 文件数 = 50 + final 1 = 51，
+总共 **~8.5 GB**。
 
 如果你磁盘紧张，可以：
 
@@ -512,19 +522,22 @@ SAC 的 replay buffer 在 1M 容量（YAML 默认值）下占 **约 850 MB / 个
    ```yaml
    # configs/default.yaml
    sac:
-     buffer_size: 100000   # 1M → 100k，约 85 MB/个
+     buffer_size: 100000   # 200k → 100k，约 85 MB/个
    ```
 2. **改大 `save_freq`**，少存几个 checkpoint：
    ```powershell
    python rl_training\train_sac.py --save-freq 50000
    ```
-   500k 步 / 50k = 只存 10 个 checkpoint + buffer，约 8.5 GB。
+   500k 步 / 50k = 只存 10 个 checkpoint + buffer，约 1.7 GB。
 3. **每次训练完手动清理旧的 checkpoint**，只留 `sac_final.zip` + `best_model.zip` + 最新一份 buffer：
    ```powershell
    # PowerShell：只保留 final / best / 最新 buffer
    Remove-Item rl_training\checkpoints\sac_*_steps.zip
    Remove-Item rl_training\checkpoints\sac_replay_buffer_*_steps.pkl
    ```
+
+> 如果把 `buffer_size` 调到 SB3 默认的 `1_000_000`，单个 buffer ≈ 850 MB，
+> 500k 步就会到 ~42 GB。建议明确保持在 200k 量级。
 
 ### eval_logs/ 子目录
 
